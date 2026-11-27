@@ -130,6 +130,8 @@ public class EngineComponent implements IResourceProvider {
             Map<String, List<String>> resourceCodeInput,
             RequestDetails theRequestDetails) {
 
+        long startNanos = System.nanoTime();
+
         // ********************************
         // DATE RANGE
         DateRangeParam dateRange = null;
@@ -203,6 +205,11 @@ public class EngineComponent implements IResourceProvider {
         // Use LinkedHashMap for automatic deduplication
         Map<String, Resource> collected = new LinkedHashMap<>();
 
+        // Cache valide solo per questa richiesta: evitano di ripetere read e ricerche
+        // con parametri identici. Non alterano il risultato perché ogni risorsa
+        // finisce comunque in "collected", che è deduplicata per Type/id.
+        RequestCache cache = new RequestCache();
+
         // 4. Per ogni resourceType: se mappaRisorseCodici contiene codici espliciti per
         //    quel tipo usali direttamente, altrimenti ricava i codici dal ValueSet dell'OperationDefinition.
         for (String resourceType : resourceTypes) {
@@ -219,7 +226,7 @@ public class EngineComponent implements IResourceProvider {
                 List<Resource> resources = new ArrayList<>();
                 for (Coding code : codes) {
                     resources.addAll(fetchResourcesByCodesAndPatient(resourceType, patientId, List.of(code),
-                            dateRange, theRequestDetails, collected));
+                            dateRange, theRequestDetails, collected, cache));
                 }
                 log.info("Recuperate {} risorse di tipo {} per patientId={} (codici espliciti={})",
                         resources.size(), resourceType, patientId, codes.size());
@@ -233,7 +240,7 @@ public class EngineComponent implements IResourceProvider {
                             "Fallback: recupero ultima risorsa tipo={} per patientId={}",
                             codeValueSetId, resourceType, patientId);
                     List<Resource> last = fetchLastResourceByPatient(resourceType, patientId, dateRange,
-                            theRequestDetails, collected);
+                            theRequestDetails, collected, cache);
                     if (last != null && !last.isEmpty()) {
                         log.info("Found last resource for type {}", resourceType);
                     }
@@ -243,7 +250,7 @@ public class EngineComponent implements IResourceProvider {
                 List<Resource> resources = new ArrayList<>();
                 for (Coding code : codes) {
                     resources.addAll(fetchResourcesByCodesAndPatient(resourceType, patientId, List.of(code),
-                            dateRange, theRequestDetails, collected));
+                            dateRange, theRequestDetails, collected, cache));
                 }
                 log.info("Recuperate {} risorse di tipo {} per patientId={} (codici filtrati={})",
                         resources.size(), resourceType, patientId, codes.size());
@@ -254,6 +261,11 @@ public class EngineComponent implements IResourceProvider {
         List<Resource> bundleResources = collected.values().stream()
                 .filter(r -> r.getResourceType() != ResourceType.Patient)
                 .collect(Collectors.toList());
+
+        log.info("[esegui-pacchetto] code={} completato in {} ms: entry={}, {}",
+                codeOperation, nanosToMillis(System.nanoTime() - startNanos), bundleResources.size(),
+                cache.summary());
+
         return buildBundle(bundleResources);
     }
 
@@ -302,7 +314,8 @@ public class EngineComponent implements IResourceProvider {
             String patientId,
             DateRangeParam dateRange,
             RequestDetails theRequestDetails,
-            Map<String, Resource> collected) {
+            Map<String, Resource> collected,
+            RequestCache cache) {
 
         int numberOfResourceSearched = 13;
         if (resourceType.equals("Observation")) {
@@ -345,9 +358,10 @@ public class EngineComponent implements IResourceProvider {
                 break;
             }
 
+            prefetchDocumentContexts(resourceType, page, theRequestDetails, cache);
             for (IBaseResource baseResource : page) {
                 if (baseResource instanceof Resource resource) {
-                    collectResourceGraph(resource, patientId, theRequestDetails, collected);
+                    collectResourceGraph(resource, patientId, theRequestDetails, collected, cache);
                     output.add(resource);
 
                     if (output.size() >= maxResults) {
@@ -379,7 +393,8 @@ public class EngineComponent implements IResourceProvider {
             List<Coding> codes,
             DateRangeParam dateRange,
             RequestDetails theRequestDetails,
-            Map<String, Resource> collected) {
+            Map<String, Resource> collected,
+            RequestCache cache) {
 
         int numberOfResourceSearched = 13;
         if (resourceType.equals("Observation")) {
@@ -444,11 +459,12 @@ public class EngineComponent implements IResourceProvider {
             if (page == null || page.isEmpty()) {
                 return out;
             }
+            prefetchDocumentContexts(resourceType, page, theRequestDetails, cache);
 
             for (IBaseResource res : page) {
                 if (res instanceof Resource) {
                     Resource resource = (Resource) res;
-                    collectResourceGraph(resource, patientId, theRequestDetails, collected);
+                    collectResourceGraph(resource, patientId, theRequestDetails, collected, cache);
                     out.add(resource);
                 }
             }
@@ -461,11 +477,12 @@ public class EngineComponent implements IResourceProvider {
             if (page == null || page.isEmpty()) {
                 break;
             }
+            prefetchDocumentContexts(resourceType, page, theRequestDetails, cache);
 
             for (IBaseResource res : page) {
                 if (res instanceof Resource) {
                     Resource resource = (Resource) res;
-                    collectResourceGraph(resource, patientId, theRequestDetails, collected);
+                    collectResourceGraph(resource, patientId, theRequestDetails, collected, cache);
                     out.add(resource);
                 }
             }
@@ -801,6 +818,16 @@ public class EngineComponent implements IResourceProvider {
      * @return The resolved resource, or null if not found or reference is invalid
      */
     public Resource readReference(Reference reference, RequestDetails requestDetails) {
+        return readReference(reference, requestDetails, null);
+    }
+
+    /**
+     * Come {@link #readReference(Reference, RequestDetails)}, ma riusa le risorse già
+     * ottenute nella stessa richiesta (da read precedenti o dagli _include della
+     * ricerca di contesto). Le risorse non trovate vengono memorizzate come assenti;
+     * gli errori diversi da "non trovata" non vengono memorizzati.
+     */
+    private Resource readReference(Reference reference, RequestDetails requestDetails, RequestCache cache) {
         if (reference == null || !reference.hasReference()) {
             return null;
         }
@@ -813,10 +840,33 @@ public class EngineComponent implements IResourceProvider {
                 if (parts.length == 2) {
                     String resourceType = parts[0];
                     String id = parts[1];
+                    String key = resourceType + "/" + id;
 
-                    IFhirResourceDao<? extends IBaseResource> dao = daoRegistry.getResourceDao(resourceType);
-                    IIdType idType = new IdType(resourceType, id);
-                    return (Resource) dao.read(idType, requestDetails);
+                    if (cache != null && cache.resources.containsKey(key)) {
+                        cache.readHits++;
+                        return cache.resources.get(key);
+                    }
+
+                    long t0 = System.nanoTime();
+                    try {
+                        IFhirResourceDao<? extends IBaseResource> dao = daoRegistry.getResourceDao(resourceType);
+                        IIdType idType = new IdType(resourceType, id);
+                        Resource read = (Resource) dao.read(idType, requestDetails);
+                        if (cache != null) {
+                            cache.resources.put(key, read);
+                        }
+                        return read;
+                    } catch (ResourceNotFoundException e) {
+                        if (cache != null) {
+                            cache.resources.put(key, null);
+                        }
+                        throw e;
+                    } finally {
+                        if (cache != null) {
+                            cache.reads++;
+                            cache.readNanos += System.nanoTime() - t0;
+                        }
+                    }
                 }
             }
         } catch (ResourceNotFoundException e) {
@@ -889,12 +939,17 @@ public class EngineComponent implements IResourceProvider {
      * @return The Encounter resource, or null if not found or not referenced
      */
     public Encounter fetchAssociatedEncounter(Resource resource, RequestDetails requestDetails) {
+        return fetchAssociatedEncounter(resource, requestDetails, null);
+    }
+
+    private Encounter fetchAssociatedEncounter(Resource resource, RequestDetails requestDetails,
+            RequestCache cache) {
         Reference encounterRef = extractEncounterReference(resource);
         if (encounterRef == null) {
             return null;
         }
 
-        Resource encounterResource = readReference(encounterRef, requestDetails);
+        Resource encounterResource = readReference(encounterRef, requestDetails, cache);
         if (encounterResource instanceof Encounter) {
             return (Encounter) encounterResource;
         }
@@ -911,7 +966,8 @@ public class EngineComponent implements IResourceProvider {
      * @param requestDetails The request context
      * @return List of contextual resources (never null, may be empty)
      */
-    private List<Resource> fetchEncounterContext(Encounter encounter, RequestDetails requestDetails) {
+    private List<Resource> fetchEncounterContext(Encounter encounter, RequestDetails requestDetails,
+            RequestCache cache) {
         List<Resource> contextResources = new ArrayList<>();
 
         if (encounter == null) {
@@ -925,7 +981,7 @@ public class EngineComponent implements IResourceProvider {
         if (encounter.hasLocation()) {
             for (Encounter.EncounterLocationComponent locationComp : encounter.getLocation()) {
                 if (locationComp.hasLocation()) {
-                    Resource location = readReference(locationComp.getLocation(), requestDetails);
+                    Resource location = readReference(locationComp.getLocation(), requestDetails, cache);
                     if (location != null) {
                         contextResources.add(location);
                     }
@@ -935,7 +991,7 @@ public class EngineComponent implements IResourceProvider {
 
         // Fetch Organization from encounter.serviceProvider
         if (encounter.hasServiceProvider()) {
-            Resource organization = readReference(encounter.getServiceProvider(), requestDetails);
+            Resource organization = readReference(encounter.getServiceProvider(), requestDetails, cache);
             if (organization != null) {
                 contextResources.add(organization);
 
@@ -948,7 +1004,7 @@ public class EngineComponent implements IResourceProvider {
         if (encounter.hasParticipant()) {
             for (Encounter.EncounterParticipantComponent participant : encounter.getParticipant()) {
                 if (participant.hasIndividual()) {
-                    Resource individual = readReference(participant.getIndividual(), requestDetails);
+                    Resource individual = readReference(participant.getIndividual(), requestDetails, cache);
                     if (individual != null) {
                         contextResources.add(individual);
 
@@ -958,7 +1014,7 @@ public class EngineComponent implements IResourceProvider {
 
                             // Fetch the Practitioner referenced by the role
                             if (role.hasPractitioner()) {
-                                Resource practitioner = readReference(role.getPractitioner(), requestDetails);
+                                Resource practitioner = readReference(role.getPractitioner(), requestDetails, cache);
                                 if (practitioner != null) {
                                     contextResources.add(practitioner);
                                 }
@@ -966,7 +1022,7 @@ public class EngineComponent implements IResourceProvider {
 
                             // Fetch the Organization referenced by the role
                             if (role.hasOrganization()) {
-                                Resource org = readReference(role.getOrganization(), requestDetails);
+                                Resource org = readReference(role.getOrganization(), requestDetails, cache);
                                 if (org != null) {
                                     contextResources.add(org);
                                 }
@@ -975,7 +1031,7 @@ public class EngineComponent implements IResourceProvider {
                             // Fetch Location resources referenced by the role
                             if (role.hasLocation()) {
                                 for (Reference locRef : role.getLocation()) {
-                                    Resource loc = readReference(locRef, requestDetails);
+                                    Resource loc = readReference(locRef, requestDetails, cache);
                                     if (loc != null) {
                                         contextResources.add(loc);
                                     }
@@ -1007,7 +1063,8 @@ public class EngineComponent implements IResourceProvider {
      */
     private List<Resource> fetchDocumentContextByInclude(
             Resource mainResource,
-            RequestDetails requestDetails) {
+            RequestDetails requestDetails,
+            RequestCache cache) {
 
         List<Resource> documentResources = new ArrayList<>();
 
@@ -1015,6 +1072,7 @@ public class EngineComponent implements IResourceProvider {
             return documentResources;
         }
 
+        long t0 = System.nanoTime();
         try {
             // Get the DAO for the main resource type
             String resourceType = mainResource.getResourceType().name();
@@ -1089,6 +1147,9 @@ public class EngineComponent implements IResourceProvider {
                         continue;
                     }
                     documentResources.add(resource);
+                    // Le risorse incluse (Encounter, Location, Organization, ...) sono le
+                    // stesse che verrebbero lette poi con dao.read: le rendiamo riusabili.
+                    cache.resources.putIfAbsent(key, resource);
                 }
             }
 
@@ -1098,6 +1159,9 @@ public class EngineComponent implements IResourceProvider {
         } catch (Exception e) {
             log.warn("Error fetching document context via _revinclude for {}: {}",
                     mainResource.getIdElement().getValue(), e.getMessage());
+        } finally {
+            cache.includeSearches++;
+            cache.includeNanos += System.nanoTime() - t0;
         }
 
         return documentResources;
@@ -1268,11 +1332,23 @@ public class EngineComponent implements IResourceProvider {
             Resource mainResource,
             String patientId,
             RequestDetails requestDetails,
-            Map<String, Resource> collected) {
+            Map<String, Resource> collected,
+            RequestCache cache) {
 
         if (mainResource == null) {
             return;
         }
+
+        // Il grafo di una risorsa principale dipende solo dalla risorsa e dal paziente:
+        // se è già stato raccolto (es. risorsa che corrisponde a più codici) non va
+        // ricalcolato. Le risorse raggiunte solo come contesto (es. un Encounter incluso)
+        // non sono in questo insieme e vengono quindi elaborate normalmente.
+        if (!cache.processedMainResources.add(resourceKey(mainResource))) {
+            cache.graphsSkipped++;
+            log.debug("Resource graph already collected for {}", resourceKey(mainResource));
+            return;
+        }
+        cache.graphs++;
 
         // Se la risorsa è una Procedure non metterla se non ha il code
         if (mainResource.getResourceType() == ResourceType.Procedure) {
@@ -1290,7 +1366,12 @@ public class EngineComponent implements IResourceProvider {
         log.debug("Collecting resource graph for {}", mainKey);
 
         // Step 1: Fetch document context via _revinclude
-        List<Resource> documentResources = fetchDocumentContextByInclude(mainResource, requestDetails);
+        List<Resource> documentResources = cache.prefetchedContext.remove(resourceKey(mainResource));
+        if (documentResources == null) {
+            documentResources = fetchDocumentContextByInclude(mainResource, requestDetails, cache);
+        } else {
+            cache.contextsFromBatch++;
+        }
 
         // Track what we found via _revinclude
         boolean hasComposition = false;
@@ -1312,16 +1393,21 @@ public class EngineComponent implements IResourceProvider {
 
         // Step 2: Extract encounter ID for fallback and context retrieval
         String encounterId = null;
-        Encounter encounter = fetchAssociatedEncounter(mainResource, requestDetails);
+        Encounter encounter = fetchAssociatedEncounter(mainResource, requestDetails, cache);
         if (encounter != null) {
             encounterId = encounter.getIdElement().getIdPart();
         }
 
-        // Step 3: Apply fallbacks if _revinclude didn't return sufficient results
+        // Step 3: Apply fallbacks if _revinclude didn't return sufficient results.
+        // I fallback dipendono solo da paziente ed encounter: stesso input, stesso esito.
+        final String fallbackEncounterId = encounterId;
+        final String fallbackKey = patientId + "|" + encounterId;
         if (!hasComposition) {
             log.info("No Composition found via _revinclude, trying fallback");
-            List<Resource> compositionFallback = fetchRelatedCompositionsFallback(
-                    mainResource, patientId, encounterId, requestDetails);
+            List<Resource> compositionFallback = cache.compositionFallback.computeIfAbsent(
+                    fallbackKey,
+                    k -> timedFallback(cache, () -> fetchRelatedCompositionsFallback(
+                            mainResource, patientId, fallbackEncounterId, requestDetails)));
 
             for (Resource comp : compositionFallback) {
                 String key = resourceKey(comp);
@@ -1333,8 +1419,10 @@ public class EngineComponent implements IResourceProvider {
 
         if (!hasDocumentReference) {
             log.info("No DocumentReference found via _revinclude, trying fallback");
-            List<Resource> docRefFallback = fetchRelatedDocumentReferencesFallback(
-                    mainResource, patientId, encounterId, requestDetails);
+            List<Resource> docRefFallback = cache.documentReferenceFallback.computeIfAbsent(
+                    fallbackKey,
+                    k -> timedFallback(cache, () -> fetchRelatedDocumentReferencesFallback(
+                            mainResource, patientId, fallbackEncounterId, requestDetails)));
 
             for (Resource docRef : docRefFallback) {
                 String key = resourceKey(docRef);
@@ -1348,7 +1436,7 @@ public class EngineComponent implements IResourceProvider {
         // Practitioner, PractitionerRole)
         if (encounter != null) {
             log.info("Fetching encounter context for Encounter/{}", encounterId);
-            List<Resource> encounterContext = fetchEncounterContext(encounter, requestDetails);
+            List<Resource> encounterContext = fetchEncounterContext(encounter, requestDetails, cache);
 
             for (Resource contextRes : encounterContext) {
                 String key = resourceKey(contextRes);
@@ -1362,5 +1450,262 @@ public class EngineComponent implements IResourceProvider {
 
         log.debug("Resource graph collection complete for {}. Total resources: {}",
                 mainKey, collected.size());
+    }
+
+    // =========================================================================
+    // Ricerca di contesto raggruppata (una ricerca per blocco di risorse principali)
+    // =========================================================================
+
+    /** Risorse principali per ricerca raggruppata: entro il limite HAPI di 1000 include per pagina. */
+    private static final int CONTEXT_BATCH_SIZE = 50;
+
+    /**
+     * Esegue la ricerca di contesto (stessi _include/_revinclude di
+     * {@link #fetchDocumentContextByInclude}) per un blocco di risorse principali con un'unica
+     * query {@code _id=a,b,c}, poi ricostruisce in memoria il contesto di ciascuna risorsa
+     * applicando le stesse regole degli include. In caso di errore non precalcola nulla e
+     * {@link #collectResourceGraph} torna alla ricerca singola.
+     */
+    private void prefetchDocumentContexts(String resourceType, List<IBaseResource> page,
+            RequestDetails requestDetails, RequestCache cache) {
+        List<Resource> mains = new ArrayList<>();
+        for (IBaseResource r : page) {
+            if (r instanceof Resource res && res.hasId()
+                    && !cache.processedMainResources.contains(resourceKey(res))
+                    && !cache.prefetchedContext.containsKey(resourceKey(res))) {
+                mains.add(res);
+            }
+        }
+        for (int from = 0; from < mains.size(); from += CONTEXT_BATCH_SIZE) {
+            List<Resource> chunk = mains.subList(from, Math.min(mains.size(), from + CONTEXT_BATCH_SIZE));
+            if (chunk.size() > 1) {
+                prefetchChunk(resourceType, chunk, requestDetails, cache);
+            }
+        }
+    }
+
+    private void prefetchChunk(String resourceType, List<Resource> chunk, RequestDetails requestDetails,
+            RequestCache cache) {
+        long t0 = System.nanoTime();
+        try {
+            IFhirResourceDao<? extends IBaseResource> dao = daoRegistry.getResourceDao(resourceType);
+            SearchParameterMap params = new SearchParameterMap();
+            TokenOrListParam ids = new TokenOrListParam();
+            for (Resource r : chunk) {
+                ids.addOr(new TokenParam(r.getIdElement().getIdPart()));
+            }
+            params.add("_id", ids);
+            params.addRevInclude(new Include("Composition:entry"));
+            Include docRefInclude = new Include("DocumentReference:related");
+            docRefInclude.setRecurse(true);
+            params.addRevInclude(docRefInclude);
+            String encounterIncludeParam = resolveEncounterIncludeSearchParam(resourceType);
+            if (encounterIncludeParam != null) {
+                params.addInclude(new Include(resourceType + ":" + encounterIncludeParam));
+            }
+            params.addInclude(new Include("Encounter:location", true));
+            params.addInclude(new Include("Location:organization", true));
+            if (ResourceType.Immunization.name().equals(resourceType)) {
+                params.addInclude(new Include("Immunization:location"));
+            }
+            params.addInclude(new Include("Composition:author", true));
+            params.addInclude(new Include("PractitionerRole:practitioner", true));
+            params.addInclude(new Include("MedicationDispense:medication", false));
+            params.addInclude(new Include("MedicationRequest:medication", false));
+            params.addInclude(new Include("MedicationAdministration:medication", false));
+            params.addInclude(new Include("MedicationStatement:medication", false));
+            params.setCount(chunk.size());
+
+            IBundleProvider provider = dao.search(params, requestDetails);
+            List<IBaseResource> loaded = provider.getResources(0, chunk.size());
+
+            // Indice delle risorse caricate, nell'ordine restituito da HAPI
+            Map<String, Resource> byKey = new LinkedHashMap<>();
+            for (IBaseResource r : loaded) {
+                if (r instanceof Resource res) {
+                    byKey.putIfAbsent(resourceKey(res), res);
+                }
+            }
+            int matched = 0;
+            for (Resource main : chunk) {
+                if (byKey.containsKey(resourceKey(main))) {
+                    matched++;
+                }
+            }
+            if (matched != chunk.size()) {
+                // Non tutte le risorse principali sono tornate: meglio la ricerca singola
+                log.warn("Ricerca di contesto raggruppata incompleta per {} ({} su {}): uso ricerca singola",
+                        resourceType, matched, chunk.size());
+                return;
+            }
+            for (Resource res : byKey.values()) {
+                cache.resources.putIfAbsent(resourceKey(res), res);
+            }
+            for (Resource main : chunk) {
+                cache.prefetchedContext.put(resourceKey(main), contextOf(byKey.get(resourceKey(main)), byKey));
+            }
+        } catch (Exception e) {
+            log.warn("Ricerca di contesto raggruppata fallita per {}: {}. Uso ricerca singola",
+                    resourceType, e.getMessage());
+        } finally {
+            cache.batchSearches++;
+            cache.batchNanos += System.nanoTime() - t0;
+        }
+    }
+
+    /**
+     * Contesto di una risorsa principale calcolato sulle risorse di una ricerca raggruppata,
+     * con le stesse regole della ricerca singola: _revinclude Composition:entry e gli _include
+     * non iterativi si applicano alla sola risorsa principale; quelli :iterate fino a punto fisso.
+     */
+    private List<Resource> contextOf(Resource main, Map<String, Resource> byKey) {
+        String mainKey = resourceKey(main);
+        java.util.Set<String> set = new java.util.LinkedHashSet<>();
+        set.add(mainKey);
+
+        // _revinclude=Composition:entry (Composition.section.entry -> risorsa principale)
+        for (Resource r : byKey.values()) {
+            if (r instanceof Composition c) {
+                for (Composition.SectionComponent section : c.getSection()) {
+                    if (section.getEntry().stream().anyMatch(ref -> mainKey.equals(refKey(ref)))) {
+                        set.add(resourceKey(c));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // _include non iterativi sulla risorsa principale
+        String type = main.getResourceType().name();
+        if (resolveEncounterIncludeSearchParam(type) != null) {
+            addIfLoaded(set, byKey, extractEncounterReference(main));
+        }
+        if (main instanceof Immunization imm) {
+            addIfLoaded(set, byKey, imm.getLocation());
+        }
+        if (main instanceof org.hl7.fhir.r4.model.MedicationDispense md && md.hasMedicationReference()) {
+            addIfLoaded(set, byKey, md.getMedicationReference());
+        }
+        if (main instanceof MedicationRequest mr && mr.hasMedicationReference()) {
+            addIfLoaded(set, byKey, mr.getMedicationReference());
+        }
+        if (main instanceof MedicationAdministration ma && ma.hasMedicationReference()) {
+            addIfLoaded(set, byKey, ma.getMedicationReference());
+        }
+        if (main instanceof org.hl7.fhir.r4.model.MedicationStatement ms && ms.hasMedicationReference()) {
+            addIfLoaded(set, byKey, ms.getMedicationReference());
+        }
+
+        // _include:iterate e _revinclude:iterate fino a punto fisso
+        boolean changed = true;
+        while (changed) {
+            int before = set.size();
+            for (String key : new ArrayList<>(set)) {
+                Resource r = byKey.get(key);
+                if (r instanceof Encounter enc) {
+                    enc.getLocation().forEach(l -> addIfLoaded(set, byKey, l.getLocation()));
+                } else if (r instanceof org.hl7.fhir.r4.model.Location loc) {
+                    addIfLoaded(set, byKey, loc.getManagingOrganization());
+                } else if (r instanceof Composition c) {
+                    c.getAuthor().forEach(a -> addIfLoaded(set, byKey, a));
+                } else if (r instanceof PractitionerRole pr) {
+                    addIfLoaded(set, byKey, pr.getPractitioner());
+                }
+            }
+            for (Resource r : byKey.values()) {
+                if (r instanceof DocumentReference dr && dr.hasContext()
+                        && dr.getContext().getRelated().stream().anyMatch(ref -> set.contains(refKey(ref)))) {
+                    set.add(resourceKey(dr));
+                }
+            }
+            changed = set.size() != before;
+        }
+
+        set.remove(mainKey);
+        List<Resource> out = new ArrayList<>();
+        for (Map.Entry<String, Resource> e : byKey.entrySet()) {
+            if (set.contains(e.getKey())) {
+                out.add(e.getValue());
+            }
+        }
+        return out;
+    }
+
+    private static void addIfLoaded(java.util.Set<String> set, Map<String, Resource> byKey, Reference ref) {
+        String key = refKey(ref);
+        if (key != null && byKey.containsKey(key)) {
+            set.add(key);
+        }
+    }
+
+    /** "Type/id" da un riferimento relativo o assoluto, senza versione. */
+    private static String refKey(Reference ref) {
+        if (ref == null || !ref.hasReference()) {
+            return null;
+        }
+        String s = ref.getReference();
+        int h = s.indexOf("/_history");
+        if (h > 0) {
+            s = s.substring(0, h);
+        }
+        String[] parts = s.split("/");
+        return parts.length < 2 ? null : parts[parts.length - 2] + "/" + parts[parts.length - 1];
+    }
+
+    // =========================================================================
+    // Cache e metriche valide per una singola esecuzione di $esegui-pacchetto
+    // =========================================================================
+
+    private List<Resource> timedFallback(RequestCache cache, java.util.function.Supplier<List<Resource>> call) {
+        long t0 = System.nanoTime();
+        try {
+            return call.get();
+        } finally {
+            cache.fallbackSearches++;
+            cache.fallbackNanos += System.nanoTime() - t0;
+        }
+    }
+
+    private static long nanosToMillis(long nanos) {
+        return nanos / 1_000_000L;
+    }
+
+    /**
+     * Stato di una singola richiesta. Non è condiviso tra richieste e non è
+     * thread-safe: l'operazione è eseguita interamente sul thread della richiesta.
+     */
+    static final class RequestCache {
+        /** Risorse ottenute per Type/id (read o _include). Valore null = non trovata. */
+        final Map<String, Resource> resources = new HashMap<>();
+        /** Risorse principali di cui è già stato raccolto il grafo. */
+        final java.util.Set<String> processedMainResources = new java.util.HashSet<>();
+        /** Esito dei fallback per chiave patientId|encounterId (encounterId può essere null). */
+        final Map<String, List<Resource>> compositionFallback = new HashMap<>();
+        final Map<String, List<Resource>> documentReferenceFallback = new HashMap<>();
+        /** Contesto calcolato dalla ricerca raggruppata, per risorsa principale (Type/id). */
+        final Map<String, List<Resource>> prefetchedContext = new HashMap<>();
+
+        int graphs;
+        int graphsSkipped;
+        int batchSearches;
+        long batchNanos;
+        int contextsFromBatch;
+        int includeSearches;
+        long includeNanos;
+        int fallbackSearches;
+        long fallbackNanos;
+        int reads;
+        int readHits;
+        long readNanos;
+
+        String summary() {
+            return String.format(
+                    "grafi=%d (saltati %d), ricercheRaggruppate=%d (%d ms, contesti %d), "
+                            + "ricercheContestoSingole=%d (%d ms), fallback=%d (%d ms), "
+                            + "read=%d (%d ms, evitate %d)",
+                    graphs, graphsSkipped, batchSearches, nanosToMillis(batchNanos), contextsFromBatch,
+                    includeSearches, nanosToMillis(includeNanos),
+                    fallbackSearches, nanosToMillis(fallbackNanos), reads, nanosToMillis(readNanos), readHits);
+        }
     }
 }

@@ -285,15 +285,16 @@ hapi:
     #    bundle_batch_pool_size: 10
     #    bundle_batch_pool_max_size: 50
 
-    #    logger:
-    #      error_format: 'ERROR - ${requestVerb} ${requestUrl}'
-    #      format: >-
-    #        Path[${servletPath}] Source[${requestHeader.x-forwarded-for}]
-    #        Operation[${operationType} ${operationName} ${idOrResourceName}]
-    #        UA[${requestHeader.user-agent}] Params[${requestParameters}]
-    #        ResponseEncoding[${responseEncodingNoDefault}]
-    #      log_exceptions: true
-    #      name: fhirtest.access
+    # Access log (LoggingInterceptor): include la durata di ogni richiesta (Time[...ms]).
+    logger:
+      error_format: 'ERROR - ${requestVerb} ${requestUrl} Time[${processingTimeMillis}ms]'
+      format: >-
+        Path[${servletPath}] Source[${requestHeader.x-forwarded-for}]
+        Operation[${operationType} ${operationName} ${idOrResourceName}]
+        UA[${requestHeader.user-agent}] Params[${requestParameters}]
+        ResponseEncoding[${responseEncodingNoDefault}] Time[${processingTimeMillis}ms]
+      log_exceptions: true
+      name: fhirtest.access
     #    max_binary_size: 104857600
     #    max_page_size: 200
     #    retain_cached_searches_mins: 60
