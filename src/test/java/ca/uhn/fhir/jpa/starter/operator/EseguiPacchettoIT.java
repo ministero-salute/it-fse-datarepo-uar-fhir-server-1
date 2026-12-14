@@ -109,6 +109,8 @@ class EseguiPacchettoIT {
         // Risorse principali
         assertTrue(keys.containsAll(List.of("Condition/C1", "Condition/C2", "Condition/C3", "Condition/C4",
                 "Observation/O1", "Encounter/E1", "Encounter/E2")), keys.toString());
+        // Observation per codice: solo la piu' recente (O1), non l'occorrenza piu' vecchia O0
+        assertTrue(!keys.contains("Observation/O0"), "Observation non piu' recente nel Bundle: " + keys);
         // Contesto encounter (condiviso e non)
         assertTrue(keys.containsAll(List.of("Location/LOC1", "Location/LOC2", "Organization/ORG1",
                 "PractitionerRole/ROLE1", "Practitioner/PR1")), keys.toString());
@@ -224,7 +226,9 @@ class EseguiPacchettoIT {
         create(condition(p, e2Ref, "2024-02-11", "B"), "C3");
         create(condition(p, null, "2024-03-01", "A"), "C4");
 
-        // Observation: O1 (L1, E2), O2 (L2 non richiesto)
+        // Observation: O0 (L1, piu' vecchia, creata per prima), O1 (L1, E2), O2 (L2 non richiesto).
+        // Per il codice L1 deve tornare la piu' recente per data clinica (O1), non la prima trovata.
+        create(observation(p, e1Ref, "2023-06-01", "L1"), "O0");
         create(observation(p, e2Ref, "2024-02-12", "L1"), "O1");
         create(observation(p, e1Ref, "2024-01-13", "L2"), "O2");
 

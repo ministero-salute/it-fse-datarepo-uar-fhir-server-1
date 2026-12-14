@@ -444,6 +444,12 @@ public class EngineComponent implements IResourceProvider {
         }
 
         if (resourceType.equals("Observation")) {
+            // Per Observation si restituisce una sola risorsa per codice: deve essere la più recente
+            // (data clinica DESC, a parità di data _lastUpdated DESC), non una qualsiasi.
+            SortSpec lastUpdatedDesc = new SortSpec("_lastUpdated", SortOrderEnum.DESC);
+            params.setSort(dateSearchParam != null
+                    ? new SortSpec(dateSearchParam, SortOrderEnum.DESC, lastUpdatedDesc)
+                    : lastUpdatedDesc);
             params.setCount(1);
         }
 
