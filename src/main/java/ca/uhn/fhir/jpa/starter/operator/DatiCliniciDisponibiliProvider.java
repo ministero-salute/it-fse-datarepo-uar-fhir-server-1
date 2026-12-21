@@ -1,8 +1,10 @@
 package ca.uhn.fhir.jpa.starter.operator;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.hl7.fhir.instance.model.api.IBaseResource;
@@ -10,9 +12,12 @@ import org.hl7.fhir.instance.model.api.IIdType;
 import org.hl7.fhir.r4.model.AllergyIntolerance;
 import org.hl7.fhir.r4.model.Bundle;
 import org.hl7.fhir.r4.model.CodeableConcept;
+import org.hl7.fhir.r4.model.Composition;
 import org.hl7.fhir.r4.model.Condition;
 import org.hl7.fhir.r4.model.DateType;
 import org.hl7.fhir.r4.model.DiagnosticReport;
+import org.hl7.fhir.r4.model.DocumentReference;
+import org.hl7.fhir.r4.model.IdType;
 import org.hl7.fhir.r4.model.Immunization;
 import org.hl7.fhir.r4.model.MedicationDispense;
 import org.hl7.fhir.r4.model.MedicationStatement;
@@ -21,12 +26,13 @@ import org.hl7.fhir.r4.model.Patient;
 import org.hl7.fhir.r4.model.Procedure;
 import org.hl7.fhir.r4.model.Resource;
 import org.hl7.fhir.r4.model.StringType;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import ca.uhn.fhir.jpa.api.dao.IFhirResourceDao;
 import ca.uhn.fhir.jpa.searchparam.SearchParameterMap;
-import ca.uhn.fhir.model.api.Include;
 import ca.uhn.fhir.rest.annotation.Operation;
 import ca.uhn.fhir.rest.annotation.OperationParam;
 import ca.uhn.fhir.rest.api.SortOrderEnum;
@@ -35,6 +41,7 @@ import ca.uhn.fhir.rest.api.server.IBundleProvider;
 import ca.uhn.fhir.rest.api.server.RequestDetails;
 import ca.uhn.fhir.rest.param.DateParam;
 import ca.uhn.fhir.rest.param.DateRangeParam;
+import ca.uhn.fhir.rest.param.ReferenceOrListParam;
 import ca.uhn.fhir.rest.param.ReferenceParam;
 import ca.uhn.fhir.rest.param.TokenParam;
 import ca.uhn.fhir.rest.server.exceptions.InvalidRequestException;
@@ -78,6 +85,14 @@ public class DatiCliniciDisponibiliProvider {
 
     @Autowired
     private IFhirResourceDao<Patient> patientDao;
+
+    @Autowired
+    private IFhirResourceDao<Composition> compositionDao;
+
+    @Autowired
+    private IFhirResourceDao<DocumentReference> documentReferenceDao;
+
+    private static final Logger log = LoggerFactory.getLogger(DatiCliniciDisponibiliProvider.class);
 
     @Operation(name = "$dati-clinici-disponibili", idempotent = true)
     public Bundle datiCliniciDisponibili(
@@ -143,25 +158,45 @@ public class DatiCliniciDisponibiliProvider {
         Set<String> addedCodeKeys = new LinkedHashSet<>();
 
         for (String rt : resourcesToSearch) {
-            List<? extends Resource> primaryResources = searchResourceWithRevinclude(
-                    rt, patientId, dateRange, requestDetails);
+            long t0 = System.nanoTime();
 
+            // 1. Risorse del tipo, nello stesso ordine di prima (_lastUpdated DESC), senza _revinclude:
+            //    la scelta della risorsa per codice e' identica, ma bastano poche query grandi.
+            List<Resource> primaryResources = searchPrimaryResources(rt, patientId, dateRange, requestDetails);
+            long tRead = System.nanoTime();
+
+            // 2. Stessa selezione di prima: prima risorsa per codice, sempre quelle senza codice
+            List<Resource> selected = new ArrayList<>();
             for (Resource resource : primaryResources) {
-                String resourceTypeName = resource.getResourceType().name();
+                CodeableConcept codeConcept = extractCodeFromResource(resource);
+                String codeKey = getCodeKey(resource.getResourceType().name(), codeConcept);
+                if (codeKey != null && !addedCodeKeys.add(codeKey)) {
+                    continue;
+                }
+                selected.add(resource);
+            }
 
-                if ("Composition".equals(resourceTypeName) || "DocumentReference".equals(resourceTypeName)) {
-                    addToBundle(bundle, resource, Bundle.SearchEntryMode.INCLUDE, addedResourceKeys);
-                } else {
-                    CodeableConcept codeConcept = extractCodeFromResource(resource);
-                    String codeKey = getCodeKey(resourceTypeName, codeConcept);
-                    if (codeKey != null && !addedCodeKeys.add(codeKey)) {
-                        continue;
-                    }
+            // 3. Documenti (Composition e DocumentReference) solo delle risorse selezionate. Sono gli
+            //    stessi che il _revinclude aggiungeva per loro; quelli delle risorse scartate non
+            //    servivano al Query (il filtro di visibilita' li scarta perche' non referenziano risorse
+            //    del Bundle) ne' alla lista finale, che esclude Composition e DocumentReference.
+            Map<String, List<Resource>> documentsByResource = fetchDocuments(selected, requestDetails);
 
-                    Resource lightResource = toLightResource(resource, codeConcept);
-                    addToBundle(bundle, lightResource, Bundle.SearchEntryMode.MATCH, addedResourceKeys);
+            // 4. Stesso ordine di prima nel Bundle: per ogni risorsa selezionata la risorsa "light",
+            //    poi i suoi documenti (prima le Composition, poi le DocumentReference)
+            for (Resource resource : selected) {
+                CodeableConcept codeConcept = extractCodeFromResource(resource);
+                addToBundle(bundle, toLightResource(resource, codeConcept), Bundle.SearchEntryMode.MATCH,
+                        addedResourceKeys);
+                for (Resource doc : documentsByResource.getOrDefault(resourceKey(resource), List.of())) {
+                    addToBundle(bundle, doc, Bundle.SearchEntryMode.INCLUDE, addedResourceKeys);
                 }
             }
+
+            long tEnd = System.nanoTime();
+            log.info("[dati-clinici-disponibili] tipo={} risorse={} selezionate={} in {} ms (lettura {} ms, documenti {} ms)",
+                    rt, primaryResources.size(), selected.size(), (tEnd - t0) / 1_000_000,
+                    (tRead - t0) / 1_000_000, (tEnd - tRead) / 1_000_000);
         }
 
         int matchCount = (int) bundle.getEntry().stream()
@@ -172,19 +207,24 @@ public class DatiCliniciDisponibiliProvider {
         return bundle;
     }
 
-    private List<Resource> searchResourceWithRevinclude(
+    /** Risorse per pagina nella lettura delle risorse principali (prima erano 10, con _revinclude). */
+    private static final int PRIMARY_PAGE_SIZE = 1000;
+
+    /** Riferimenti per query nella ricerca raggruppata dei documenti (Composition?entry=a,b,c). */
+    private static final int DOCUMENT_BATCH_SIZE = 50;
+
+    /**
+     * Tutte le risorse del tipo per il Patient (e il periodo), nello stesso ordine della versione
+     * precedente (_lastUpdated DESC con paginazione a offset), ma senza _revinclude e a pagine grandi.
+     */
+    private List<Resource> searchPrimaryResources(
             String resourceTypeName,
             IIdType patientId,
             DateRangeParam dateRange,
             RequestDetails requestDetails) {
 
-        System.out.println("Cerco risorse per dati clinici disponibili per tipo " + resourceTypeName
-                + " e per paziente con id " + patientId);
-
         IFhirResourceDao<?> dao = getDaoForResourceType(resourceTypeName);
         List<Resource> collected = new ArrayList<>();
-
-        int count = 10;
         int offset = 0;
 
         while (true) {
@@ -193,33 +233,120 @@ public class DatiCliniciDisponibiliProvider {
                     patientId,
                     getDateSPForResourceType(resourceTypeName),
                     dateRange);
-
-            map.addRevInclude(new Include("Composition:entry"));
-            map.addRevInclude(new Include("DocumentReference:related", true));
             map.setLoadSynchronous(true);
             map.setSort(new SortSpec("_lastUpdated", SortOrderEnum.DESC));
-            map.setCount(count);
+            map.setCount(PRIMARY_PAGE_SIZE);
             map.setOffset(offset);
 
-            IBundleProvider results = dao.search(map, requestDetails);
-            List<IBaseResource> page = results.getResources(0, Integer.MAX_VALUE);
-
-            if (page == null || page.isEmpty())
+            // Il DAO puo' ridurre il _count richiesto (default/max page size del server, applicati perche'
+            // la RequestDetails e' quella della operation): si avanza della dimensione effettiva della
+            // pagina e ci si ferma solo su pagina vuota, cosi' nessuna risorsa viene saltata.
+            List<IBaseResource> page = dao.search(map, requestDetails).getResources(0, Integer.MAX_VALUE);
+            if (page == null || page.isEmpty()) {
                 break;
-
+            }
             page.stream()
                     .filter(Resource.class::isInstance)
                     .map(Resource.class::cast)
+                    .filter(r -> r.getResourceType().name().equals(resourceTypeName))
                     .forEach(collected::add);
+            offset += page.size();
+        }
+        return collected;
+    }
 
-            if (page.size() < count)
-                break;
-            offset += count;
+    /**
+     * Documenti delle risorse selezionate, come li aggiungevano i _revinclude della versione precedente:
+     * Composition con section.entry che referenzia la risorsa (Composition:entry) e DocumentReference
+     * con context.related che referenzia la risorsa o una di quelle Composition
+     * (DocumentReference:related con iterate). Ricerche raggruppate: poche query per tipo di risorsa.
+     *
+     * @return per ogni risorsa (chiave Tipo/id) le sue Composition seguite dalle sue DocumentReference
+     */
+    private Map<String, List<Resource>> fetchDocuments(List<Resource> resources, RequestDetails requestDetails) {
+        Map<String, List<Resource>> byResource = new LinkedHashMap<>();
+        if (resources.isEmpty()) {
+            return byResource;
+        }
+        List<String> resourceRefs = resources.stream().map(this::resourceKey).toList();
+        resourceRefs.forEach(k -> byResource.put(k, new ArrayList<>()));
+
+        // Composition che referenziano le risorse
+        Map<String, Set<String>> compositionsOfResource = new LinkedHashMap<>();
+        Map<String, Resource> compositions = new LinkedHashMap<>();
+        for (Resource comp : searchByReference(compositionDao, Composition.SP_ENTRY, resourceRefs, requestDetails)) {
+            String compKey = resourceKey(comp);
+            compositions.putIfAbsent(compKey, comp);
+            for (String ref : referencesOf(((Composition) comp).getSection())) {
+                if (byResource.containsKey(ref)) {
+                    compositionsOfResource.computeIfAbsent(ref, k -> new LinkedHashSet<>()).add(compKey);
+                }
+            }
         }
 
-        System.out.println("Totale risorse recuperate per " + resourceTypeName + ": " + collected.size());
+        // DocumentReference collegate alle risorse o alle loro Composition
+        List<String> relatedRefs = new ArrayList<>(resourceRefs);
+        relatedRefs.addAll(compositions.keySet());
+        List<Resource> docRefs = searchByReference(documentReferenceDao, DocumentReference.SP_RELATED, relatedRefs,
+                requestDetails);
 
-        return collected;
+        for (String ref : resourceRefs) {
+            List<Resource> docs = byResource.get(ref);
+            Set<String> compKeys = compositionsOfResource.getOrDefault(ref, Set.of());
+            compKeys.forEach(k -> docs.add(compositions.get(k)));
+            for (Resource dr : docRefs) {
+                Set<String> related = new LinkedHashSet<>();
+                ((DocumentReference) dr).getContext().getRelated()
+                        .forEach(r -> related.add(normalizeReference(r.getReference())));
+                if (related.contains(ref) || related.stream().anyMatch(compKeys::contains)) {
+                    docs.add(dr);
+                }
+            }
+        }
+        return byResource;
+    }
+
+    /** Ricerca {@code <dao>?<param>=ref1,ref2,...} a blocchi, risultati deduplicati per Tipo/id. */
+    private List<Resource> searchByReference(IFhirResourceDao<?> dao, String param, List<String> refs,
+            RequestDetails requestDetails) {
+        Map<String, Resource> found = new LinkedHashMap<>();
+        for (int from = 0; from < refs.size(); from += DOCUMENT_BATCH_SIZE) {
+            ReferenceOrListParam or = new ReferenceOrListParam();
+            refs.subList(from, Math.min(refs.size(), from + DOCUMENT_BATCH_SIZE))
+                    .forEach(r -> or.addOr(new ReferenceParam(r)));
+            SearchParameterMap map = new SearchParameterMap();
+            map.setLoadSynchronous(true);
+            map.add(param, or);
+            for (IBaseResource r : dao.search(map, requestDetails).getResources(0, Integer.MAX_VALUE)) {
+                if (r instanceof Resource res) {
+                    found.putIfAbsent(resourceKey(res), res);
+                }
+            }
+        }
+        return new ArrayList<>(found.values());
+    }
+
+    /** Riferimenti (normalizzati a Tipo/id) contenuti nelle section, anche annidate. */
+    private Set<String> referencesOf(List<Composition.SectionComponent> sections) {
+        Set<String> refs = new LinkedHashSet<>();
+        for (Composition.SectionComponent s : sections) {
+            s.getEntry().forEach(e -> refs.add(normalizeReference(e.getReference())));
+            refs.addAll(referencesOf(s.getSection()));
+        }
+        return refs;
+    }
+
+    /** "http://x/fhir/Observation/1/_history/2" -> "Observation/1". */
+    private static String normalizeReference(String reference) {
+        if (reference == null) {
+            return "";
+        }
+        IdType id = new IdType(reference);
+        return id.hasResourceType() ? id.getResourceType() + "/" + id.getIdPart() : reference;
+    }
+
+    private String resourceKey(Resource r) {
+        return r.getResourceType().name() + "/" + r.getIdElement().toUnqualifiedVersionless().getIdPart();
     }
 
     private IFhirResourceDao<?> getDaoForResourceType(String resourceTypeName) {
