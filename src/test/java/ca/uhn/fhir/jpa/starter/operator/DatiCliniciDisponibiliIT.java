@@ -209,7 +209,11 @@ class DatiCliniciDisponibiliIT {
                             .map(x -> norm(x.getReference()))
                             .anyMatch(x -> x.equals(k) || comps.contains(x));
                     if (linked) {
-                        docs.add(key(d));
+                        // id + security label + eventi: quello che legge il filtro di visibilita' del Query
+                        TreeSet<String> labels = new TreeSet<>();
+                        d.getSecurityLabel().forEach(cc -> cc.getCoding().forEach(c -> labels.add("sec:" + c.getCode())));
+                        d.getContext().getEvent().forEach(cc -> cc.getCoding().forEach(c -> labels.add("evt:" + c.getCode())));
+                        docs.add(key(d) + labels);
                     }
                 }
             }
@@ -295,12 +299,75 @@ class DatiCliniciDisponibiliIT {
             if (i % 5 == 0) {
                 dr.getContext().addRelated(refs.get(0)); // anche collegamento diretto alla risorsa
             }
+            // security label e P81 su alcuni documenti: devono arrivare identici al filtro del Query
+            if (i % 7 == 0) {
+                dr.addSecurityLabel().addCoding().setSystem(EVENT_OID).setCode("P99");
+            }
+            if (i % 9 == 0) {
+                dr.addSecurityLabel().addCoding().setSystem(EVENT_OID).setCode("P98");
+            }
+            if (i % 11 == 0) {
+                dr.getContext().addEvent().addCoding().setSystem(EVENT_OID).setCode("P81");
+            }
             dr.addContent().getAttachment().setUrl("http://example.org/doc/" + i);
             create(dr);
         }
         // risorse senza nessun documento
         create(observation(pat, "SOLO-1", "2025-03-01"));
         create(procedure(pat, "P3", "2025-03-02"));
+
+        // 30 codici distinti, ognuno in un proprio documento: la ricerca raggruppata dei documenti deve
+        // restituirne piu' del page size di default del server (20), altrimenti alcuni codici perdono i
+        // documenti e il filtro del Query li toglie dalla lista
+        for (int i = 0; i < 30; i++) {
+            String date = String.format("2026-%02d-%02d", (i % 12) + 1, (i % 27) + 1);
+            Reference obs = create(observation(pat, "MANY-" + i, date));
+            Composition comp = new Composition();
+            comp.setStatus(Composition.CompositionStatus.FINAL);
+            comp.getType().addCoding().setSystem(LOINC).setCode("11502-2");
+            comp.setSubject(pat);
+            comp.setDateElement(new DateTimeType(date));
+            comp.setTitle("many " + i);
+            comp.addSection().addEntry(obs);
+            Reference compRef = create(comp);
+            DocumentReference dr = new DocumentReference();
+            dr.setStatus(Enumerations.DocumentReferenceStatus.CURRENT);
+            dr.setSubject(pat);
+            dr.getContext().addRelated(compRef);
+            dr.addContent().getAttachment().setUrl("http://example.org/many/" + i);
+            create(dr);
+        }
+
+        // Casi limite della chiave di codice (insieme ordinato di tutti i system|code della risorsa)
+        create(observationCodings(pat, "2025-04-01", "http://a|X", "http://b|Y"));
+        create(observationCodings(pat, "2025-04-02", "http://b|Y", "http://a|X")); // stessa chiave, altro ordine
+        create(observationCodings(pat, "2025-04-03", "http://a|X"));                // chiave diversa
+        create(observationCodings(pat, "2025-04-04", "|SENZA-SYSTEM"));             // coding senza system
+        create(observationCodings(pat, "2025-04-05", "http://solo-system|"));      // coding senza code
+        Observation onlyText = observation(pat, null, "2025-04-06");
+        onlyText.getCode().setText("Solo testo");                                   // chiave da testo
+        create(onlyText);
+        create(observationCodings(pat, "2025-04-07", "http://loinc.org|2339-0", "http://altro|G"));
+    }
+
+    private static final String EVENT_OID = "urn:oid:2.16.840.1.113883.2.9.3.3.6.1.3";
+
+    private Observation observationCodings(Reference p, String date, String... systemPipeCode) {
+        Observation o = new Observation();
+        o.setStatus(Observation.ObservationStatus.FINAL);
+        o.setSubject(p);
+        for (String sc : systemPipeCode) {
+            String[] parts = sc.split("\\|", -1);
+            Coding c = o.getCode().addCoding();
+            if (!parts[0].isEmpty()) {
+                c.setSystem(parts[0]);
+            }
+            if (!parts[1].isEmpty()) {
+                c.setCode(parts[1]);
+            }
+        }
+        o.setEffective(new DateTimeType(date));
+        return o;
     }
 
     private Observation observation(Reference p, String code, String date) {

@@ -1,11 +1,16 @@
 package ca.uhn.fhir.jpa.starter.operator;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
+
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
 
 import org.hl7.fhir.instance.model.api.IBaseResource;
 import org.hl7.fhir.instance.model.api.IIdType;
@@ -32,6 +37,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import ca.uhn.fhir.jpa.api.dao.IFhirResourceDao;
+import ca.uhn.fhir.jpa.dao.tx.IHapiTransactionService;
+import ca.uhn.fhir.jpa.model.dao.JpaPid;
 import ca.uhn.fhir.jpa.searchparam.SearchParameterMap;
 import ca.uhn.fhir.rest.annotation.Operation;
 import ca.uhn.fhir.rest.annotation.OperationParam;
@@ -91,6 +98,12 @@ public class DatiCliniciDisponibiliProvider {
 
     @Autowired
     private IFhirResourceDao<DocumentReference> documentReferenceDao;
+
+    @PersistenceContext
+    private EntityManager entityManager;
+
+    @Autowired
+    private IHapiTransactionService transactionService;
 
     private static final Logger log = LoggerFactory.getLogger(DatiCliniciDisponibiliProvider.class);
 
@@ -160,21 +173,12 @@ public class DatiCliniciDisponibiliProvider {
         for (String rt : resourcesToSearch) {
             long t0 = System.nanoTime();
 
-            // 1. Risorse del tipo, nello stesso ordine di prima (_lastUpdated DESC), senza _revinclude:
-            //    la scelta della risorsa per codice e' identica, ma bastano poche query grandi.
-            List<Resource> primaryResources = searchPrimaryResources(rt, patientId, dateRange, requestDetails);
+            // 1-2. Stessa selezione di prima (prima risorsa per codice nell'ordine _lastUpdated DESC,
+            //      sempre quelle senza codice), calcolata da id e indice dei codici: si caricano per intero
+            //      solo le risorse selezionate, non tutte quelle del paziente.
+            SelectionResult selection = selectByIndex(rt, patientId, dateRange, requestDetails, addedCodeKeys);
+            List<Resource> selected = selection.selected();
             long tRead = System.nanoTime();
-
-            // 2. Stessa selezione di prima: prima risorsa per codice, sempre quelle senza codice
-            List<Resource> selected = new ArrayList<>();
-            for (Resource resource : primaryResources) {
-                CodeableConcept codeConcept = extractCodeFromResource(resource);
-                String codeKey = getCodeKey(resource.getResourceType().name(), codeConcept);
-                if (codeKey != null && !addedCodeKeys.add(codeKey)) {
-                    continue;
-                }
-                selected.add(resource);
-            }
 
             // 3. Documenti (Composition e DocumentReference) solo delle risorse selezionate che producono
             //    una voce nella List del Query (con un codice). Sono gli stessi che il _revinclude aggiungeva
@@ -197,10 +201,10 @@ public class DatiCliniciDisponibiliProvider {
             }
 
             long tEnd = System.nanoTime();
-            log.info("[dati-clinici-disponibili] tipo={} risorse={} selezionate={} (con codice {}) in {} ms "
-                    + "(lettura {} ms, documenti {} ms)",
-                    rt, primaryResources.size(), selected.size(), withCode.size(), (tEnd - t0) / 1_000_000,
-                    (tRead - t0) / 1_000_000, (tEnd - tRead) / 1_000_000);
+            log.info("[dati-clinici-disponibili] tipo={} risorse={} selezionate={} (con codice {}, lette per intero {}) "
+                    + "in {} ms (selezione {} ms, documenti {} ms)",
+                    rt, selection.total(), selected.size(), withCode.size(), selection.loaded(),
+                    (tEnd - t0) / 1_000_000, (tRead - t0) / 1_000_000, (tEnd - tRead) / 1_000_000);
         }
 
         int matchCount = (int) bundle.getEntry().stream()
@@ -214,14 +218,192 @@ public class DatiCliniciDisponibiliProvider {
     /** Riferimenti per query nella ricerca raggruppata dei documenti (Composition?entry=a,b,c). */
     private static final int DOCUMENT_BATCH_SIZE = 50;
 
+    /** Massimo di id letti per tipo (il default HAPI per le ricerche interne e' 10.000). */
+    private static final int MAX_IDS_PER_TYPE = 1_000_000;
+
+    /** Id per query nella lettura dei codici dall'indice (clausola IN). */
+    private static final int INDEX_BATCH_SIZE = 900;
+
+    /** Search parameter di tipo token che indicizza il codice usato da {@link #extractCodeFromResource}. */
+    private static final Map<String, String> CODE_SEARCH_PARAM = Map.of(
+            "Observation", "code",
+            "Condition", "code",
+            "AllergyIntolerance", "code",
+            "MedicationStatement", "code",
+            "MedicationDispense", "code",
+            "Immunization", "vaccine-code",
+            "Procedure", "code",
+            "DiagnosticReport", "code");
+
+    /** Esito della selezione per un tipo di risorsa. */
+    private record SelectionResult(List<Resource> selected, int total, int loaded) {
+    }
+
+    /**
+     * Seleziona le risorse del tipo con la stessa regola della versione originale (ordine _lastUpdated DESC,
+     * prima risorsa per chiave di codice, sempre quelle senza chiave) senza caricare tutte le risorse:
+     * <ol>
+     * <li>id interni (PID) delle risorse del tipo per il Patient e il periodo, nell'ordine _lastUpdated DESC
+     * (una query, nessuna risorsa caricata);</li>
+     * <li>system|code di ciascuna risorsa dalla tabella di indice HFJ_SPIDX_TOKEN, per il search parameter
+     * di codice del tipo (query a blocchi);</li>
+     * <li>stessa chiave di {@link #getCodeKey}: la prima risorsa per chiave viene selezionata. Le risorse
+     * senza codice indicizzato (nessun coding con system o code) vengono sempre selezionate, come prima;</li>
+     * <li>caricamento per intero solo delle risorse selezionate.</li>
+     * </ol>
+     * Dopo il caricamento la chiave viene ricalcolata dalla risorsa con {@link #getCodeKey}: se per un caso
+     * particolare (es. codice indicizzato da un path diverso, testo senza coding) l'indice non bastasse, si
+     * ripiega sulla lettura completa del tipo come nella versione precedente, cosi' il risultato resta
+     * comunque identico.
+     */
+    private SelectionResult selectByIndex(String rt, IIdType patientId, DateRangeParam dateRange,
+            RequestDetails requestDetails, Set<String> addedCodeKeys) {
+
+        IFhirResourceDao<?> dao = getDaoForResourceType(rt);
+        SearchParameterMap map = buildBaseMap(getPatientSPForResourceType(rt), patientId,
+                getDateSPForResourceType(rt), dateRange);
+        map.setLoadSynchronous(true);
+        map.setLoadSynchronousUpTo(MAX_IDS_PER_TYPE);
+        map.setSort(new SortSpec("_lastUpdated", SortOrderEnum.DESC));
+
+        List<JpaPid> pids = dao.searchForIds(map, requestDetails);
+        if (pids.isEmpty()) {
+            return new SelectionResult(List.of(), 0, 0);
+        }
+        if (pids.size() >= MAX_IDS_PER_TYPE) {
+            log.warn("[dati-clinici-disponibili] tipo={} raggiunto il limite di {} risorse: lettura completa", rt,
+                    MAX_IDS_PER_TYPE);
+            return selectByFullRead(rt, patientId, dateRange, requestDetails, addedCodeKeys);
+        }
+
+        Map<Long, TreeSet<String>> codesByPid = loadIndexedCodes(rt, pids);
+
+        // Risorse per cui l'indice non basta a ricostruire la chiave: senza token di codice (la chiave puo'
+        // venire dal testo) e, per AllergyIntolerance, tutte (il search parameter "code" indicizza anche
+        // reaction.substance, mentre la chiave usa solo AllergyIntolerance.code). Per queste la chiave si
+        // calcola dalla risorsa, caricandola: sono le risorse senza codice, quindi in genere poche.
+        boolean indexAlwaysReliable = !"AllergyIntolerance".equals(rt);
+        List<JpaPid> needResource = pids.stream()
+                .filter(p -> !indexAlwaysReliable || !codesByPid.containsKey(p.getId()))
+                .toList();
+        Map<Long, Resource> preloaded = new HashMap<>();
+        List<Resource> preloadedList = loadByPids(dao, needResource, requestDetails);
+        for (int i = 0; i < preloadedList.size(); i++) {
+            preloaded.put(needResource.get(i).getId(), preloadedList.get(i));
+        }
+
+        // Selezione, senza toccare addedCodeKeys finche' la verifica non e' riuscita
+        Set<String> seen = new LinkedHashSet<>(addedCodeKeys);
+        List<JpaPid> chosen = new ArrayList<>();
+        Map<Long, String> expectedKey = new LinkedHashMap<>();
+        for (JpaPid pid : pids) {
+            Resource pre = preloaded.get(pid.getId());
+            String key;
+            if (pre != null) {
+                key = getCodeKey(rt, extractCodeFromResource(pre));
+            } else {
+                key = rt + ":" + String.join(",", codesByPid.get(pid.getId()));
+            }
+            if (key != null && !seen.add(key)) {
+                continue;
+            }
+            chosen.add(pid);
+            expectedKey.put(pid.getId(), key);
+        }
+
+        List<JpaPid> toLoad = chosen.stream().filter(p -> !preloaded.containsKey(p.getId())).toList();
+        Map<Long, Resource> loadedById = new HashMap<>(preloaded);
+        List<Resource> loadedList = loadByPids(dao, toLoad, requestDetails);
+        for (int i = 0; i < loadedList.size(); i++) {
+            loadedById.put(toLoad.get(i).getId(), loadedList.get(i));
+        }
+        List<Resource> loaded = new ArrayList<>(chosen.size());
+        for (JpaPid pid : chosen) {
+            loaded.add(loadedById.get(pid.getId()));
+        }
+
+        // Verifica: la chiave calcolata dalla risorsa deve coincidere con quella dell'indice
+        for (int i = 0; i < loaded.size(); i++) {
+            Resource r = loaded.get(i);
+            String fromResource = getCodeKey(rt, extractCodeFromResource(r));
+            String fromIndex = expectedKey.get(chosen.get(i).getId());
+            if (!java.util.Objects.equals(fromResource, fromIndex)) {
+                log.warn("[dati-clinici-disponibili] tipo={} chiave da indice '{}' diversa da risorsa '{}' ({}): "
+                        + "lettura completa", rt, fromIndex, fromResource, resourceKey(r));
+                return selectByFullRead(rt, patientId, dateRange, requestDetails, addedCodeKeys);
+            }
+        }
+        addedCodeKeys.clear();
+        addedCodeKeys.addAll(seen);
+        return new SelectionResult(loaded, pids.size(), loadedById.size());
+    }
+
+    /**
+     * system|code indicizzati (search parameter di codice del tipo) per ciascun PID, letti da HFJ_SPIDX_TOKEN.
+     * Stesso formato della chiave di {@link #getCodeKey}: "system|code", system/code mancanti come stringa vuota.
+     */
+    private Map<Long, TreeSet<String>> loadIndexedCodes(String rt, List<JpaPid> pids) {
+        String paramName = CODE_SEARCH_PARAM.get(rt);
+        Map<Long, TreeSet<String>> out = new HashMap<>();
+        for (int from = 0; from < pids.size(); from += INDEX_BATCH_SIZE) {
+            List<Long> chunk = pids.subList(from, Math.min(pids.size(), from + INDEX_BATCH_SIZE)).stream()
+                    .map(JpaPid::getId).toList();
+            List<Object[]> rows = transactionService.withSystemRequest().execute(() -> entityManager
+                    .createQuery("SELECT t.myResourcePid, t.mySystem, t.myValue FROM ResourceIndexedSearchParamToken t"
+                            + " WHERE t.myResourcePid IN (:pids) AND t.myResourceType = :rt AND t.myParamName = :sp",
+                            Object[].class)
+                    .setParameter("pids", chunk)
+                    .setParameter("rt", rt)
+                    .setParameter("sp", paramName)
+                    .getResultList());
+            for (Object[] row : rows) {
+                String system = row[1] == null ? "" : (String) row[1];
+                String value = row[2] == null ? "" : (String) row[2];
+                if (system.isEmpty() && value.isEmpty()) {
+                    continue;
+                }
+                out.computeIfAbsent((Long) row[0], k -> new TreeSet<>()).add(system + "|" + value);
+            }
+        }
+        return out;
+    }
+
+    /** Carica le risorse per PID: stessa dimensione e stesso ordine della lista richiesta. */
+    private List<Resource> loadByPids(IFhirResourceDao<?> dao, List<JpaPid> pids, RequestDetails requestDetails) {
+        List<Resource> out = new ArrayList<>(pids.size());
+        if (pids.isEmpty()) {
+            return out;
+        }
+        transactionService.withRequest(requestDetails).execute(() -> {
+            for (JpaPid pid : pids) {
+                out.add((Resource) dao.readByPid(pid));
+            }
+            return null;
+        });
+        return out;
+    }
+
+    /**
+     * Selezione con lettura completa delle risorse del tipo (comportamento della versione precedente), usata
+     * solo come ripiego se l'indice non permette di garantire lo stesso risultato.
+     */
+    private SelectionResult selectByFullRead(String rt, IIdType patientId, DateRangeParam dateRange,
+            RequestDetails requestDetails, Set<String> addedCodeKeys) {
+        List<Resource> all = searchPrimaryResources(rt, patientId, dateRange, requestDetails);
+        List<Resource> selected = new ArrayList<>();
+        for (Resource resource : all) {
+            String codeKey = getCodeKey(rt, extractCodeFromResource(resource));
+            if (codeKey != null && !addedCodeKeys.add(codeKey)) {
+                continue;
+            }
+            selected.add(resource);
+        }
+        return new SelectionResult(selected, all.size(), all.size());
+    }
+
     /**
      * Tutte le risorse del tipo per il Patient (e il periodo), nello stesso ordine della versione
      * precedente (_lastUpdated DESC), senza _revinclude e con una sola query.
-     * <p>
-     * Si usa {@code searchForResources} e non {@code search}: {@code search} applica alla mappa il page
-     * size di default del server (20) preso dalla richiesta HTTP dell'operation, quindi richiederebbe
-     * centinaia di query a offset crescente; {@code searchForResources} restituisce tutte le risorse
-     * ordinate, caricandole a blocchi.
      */
     private List<Resource> searchPrimaryResources(
             String resourceTypeName,
@@ -317,7 +499,9 @@ public class DatiCliniciDisponibiliProvider {
             SearchParameterMap map = new SearchParameterMap();
             map.setLoadSynchronous(true);
             map.add(param, or);
-            for (IBaseResource r : dao.search(map, requestDetails).getResources(0, Integer.MAX_VALUE)) {
+            // searchForResources e non search: search applicherebbe il page size di default del server (20)
+            // e con piu' di 20 documenti per blocco alcuni andrebbero persi
+            for (IBaseResource r : dao.searchForResources(map, requestDetails)) {
                 if (r instanceof Resource res) {
                     found.putIfAbsent(resourceKey(res), res);
                 }
