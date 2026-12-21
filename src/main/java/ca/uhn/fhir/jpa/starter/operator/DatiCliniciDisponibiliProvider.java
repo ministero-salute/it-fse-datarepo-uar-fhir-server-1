@@ -176,11 +176,14 @@ public class DatiCliniciDisponibiliProvider {
                 selected.add(resource);
             }
 
-            // 3. Documenti (Composition e DocumentReference) solo delle risorse selezionate. Sono gli
-            //    stessi che il _revinclude aggiungeva per loro; quelli delle risorse scartate non
-            //    servivano al Query (il filtro di visibilita' li scarta perche' non referenziano risorse
-            //    del Bundle) ne' alla lista finale, che esclude Composition e DocumentReference.
-            Map<String, List<Resource>> documentsByResource = fetchDocuments(selected, requestDetails);
+            // 3. Documenti (Composition e DocumentReference) solo delle risorse selezionate che producono
+            //    una voce nella List del Query (con un codice). Sono gli stessi che il _revinclude aggiungeva
+            //    per loro; quelli delle risorse scartate o senza codice non cambiano la List finale: il Query
+            //    esclude Composition/DocumentReference e le risorse senza codice.
+            List<Resource> withCode = selected.stream()
+                    .filter(r -> producesListEntry(extractCodeFromResource(r)))
+                    .toList();
+            Map<String, List<Resource>> documentsByResource = fetchDocuments(withCode, requestDetails);
 
             // 4. Stesso ordine di prima nel Bundle: per ogni risorsa selezionata la risorsa "light",
             //    poi i suoi documenti (prima le Composition, poi le DocumentReference)
@@ -194,8 +197,9 @@ public class DatiCliniciDisponibiliProvider {
             }
 
             long tEnd = System.nanoTime();
-            log.info("[dati-clinici-disponibili] tipo={} risorse={} selezionate={} in {} ms (lettura {} ms, documenti {} ms)",
-                    rt, primaryResources.size(), selected.size(), (tEnd - t0) / 1_000_000,
+            log.info("[dati-clinici-disponibili] tipo={} risorse={} selezionate={} (con codice {}) in {} ms "
+                    + "(lettura {} ms, documenti {} ms)",
+                    rt, primaryResources.size(), selected.size(), withCode.size(), (tEnd - t0) / 1_000_000,
                     (tRead - t0) / 1_000_000, (tEnd - tRead) / 1_000_000);
         }
 
@@ -207,15 +211,17 @@ public class DatiCliniciDisponibiliProvider {
         return bundle;
     }
 
-    /** Risorse per pagina nella lettura delle risorse principali (prima erano 10, con _revinclude). */
-    private static final int PRIMARY_PAGE_SIZE = 1000;
-
     /** Riferimenti per query nella ricerca raggruppata dei documenti (Composition?entry=a,b,c). */
     private static final int DOCUMENT_BATCH_SIZE = 50;
 
     /**
      * Tutte le risorse del tipo per il Patient (e il periodo), nello stesso ordine della versione
-     * precedente (_lastUpdated DESC con paginazione a offset), ma senza _revinclude e a pagine grandi.
+     * precedente (_lastUpdated DESC), senza _revinclude e con una sola query.
+     * <p>
+     * Si usa {@code searchForResources} e non {@code search}: {@code search} applica alla mappa il page
+     * size di default del server (20) preso dalla richiesta HTTP dell'operation, quindi richiederebbe
+     * centinaia di query a offset crescente; {@code searchForResources} restituisce tutte le risorse
+     * ordinate, caricandole a blocchi.
      */
     private List<Resource> searchPrimaryResources(
             String resourceTypeName,
@@ -224,35 +230,29 @@ public class DatiCliniciDisponibiliProvider {
             RequestDetails requestDetails) {
 
         IFhirResourceDao<?> dao = getDaoForResourceType(resourceTypeName);
+        SearchParameterMap map = buildBaseMap(
+                getPatientSPForResourceType(resourceTypeName),
+                patientId,
+                getDateSPForResourceType(resourceTypeName),
+                dateRange);
+        map.setLoadSynchronous(true);
+        map.setSort(new SortSpec("_lastUpdated", SortOrderEnum.DESC));
+
         List<Resource> collected = new ArrayList<>();
-        int offset = 0;
-
-        while (true) {
-            SearchParameterMap map = buildBaseMap(
-                    getPatientSPForResourceType(resourceTypeName),
-                    patientId,
-                    getDateSPForResourceType(resourceTypeName),
-                    dateRange);
-            map.setLoadSynchronous(true);
-            map.setSort(new SortSpec("_lastUpdated", SortOrderEnum.DESC));
-            map.setCount(PRIMARY_PAGE_SIZE);
-            map.setOffset(offset);
-
-            // Il DAO puo' ridurre il _count richiesto (default/max page size del server, applicati perche'
-            // la RequestDetails e' quella della operation): si avanza della dimensione effettiva della
-            // pagina e ci si ferma solo su pagina vuota, cosi' nessuna risorsa viene saltata.
-            List<IBaseResource> page = dao.search(map, requestDetails).getResources(0, Integer.MAX_VALUE);
-            if (page == null || page.isEmpty()) {
-                break;
+        for (IBaseResource r : dao.searchForResources(map, requestDetails)) {
+            if (r instanceof Resource res && res.getResourceType().name().equals(resourceTypeName)) {
+                collected.add(res);
             }
-            page.stream()
-                    .filter(Resource.class::isInstance)
-                    .map(Resource.class::cast)
-                    .filter(r -> r.getResourceType().name().equals(resourceTypeName))
-                    .forEach(collected::add);
-            offset += page.size();
         }
         return collected;
+    }
+
+    /**
+     * Vero se la risorsa produce una voce nella List finale del Query
+     * (FHIRSRV.createDatiCliniciDisponibili: primo coding con code valorizzato).
+     */
+    private static boolean producesListEntry(CodeableConcept codeConcept) {
+        return codeConcept != null && codeConcept.hasCoding() && codeConcept.getCodingFirstRep().hasCode();
     }
 
     /**

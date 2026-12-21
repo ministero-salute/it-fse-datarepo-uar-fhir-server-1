@@ -11,12 +11,17 @@ import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 import org.hl7.fhir.instance.model.api.IBaseResource;
+import org.hl7.fhir.r4.model.AllergyIntolerance;
 import org.hl7.fhir.r4.model.Bundle;
+import org.hl7.fhir.r4.model.CodeableConcept;
+import org.hl7.fhir.r4.model.Coding;
 import org.hl7.fhir.r4.model.Composition;
 import org.hl7.fhir.r4.model.DateTimeType;
 import org.hl7.fhir.r4.model.DateType;
 import org.hl7.fhir.r4.model.DocumentReference;
 import org.hl7.fhir.r4.model.Enumerations;
+import org.hl7.fhir.r4.model.Medication;
+import org.hl7.fhir.r4.model.MedicationStatement;
 import org.hl7.fhir.r4.model.Observation;
 import org.hl7.fhir.r4.model.Parameters;
 import org.hl7.fhir.r4.model.Patient;
@@ -92,7 +97,8 @@ class DatiCliniciDisponibiliIT {
 
     @Test
     void perTipoStessoRisultato() {
-        for (String t : List.of("Observation", "Procedure", "Condition", "Immunization")) {
+        for (String t : List.of("Observation", "Procedure", "Condition", "Immunization", "AllergyIntolerance",
+                "MedicationStatement")) {
             assertSameResult(t, null, null);
         }
     }
@@ -112,8 +118,42 @@ class DatiCliniciDisponibiliIT {
 
         assertEquals(matches(expected), matches(actual), "Risorse match diverse (" + ctx + ")");
         assertEquals(documentsByMatch(expected), documentsByMatch(actual), "Documenti diversi (" + ctx + ")");
+        assertEquals(queryList(expected), queryList(actual), "List finale del Query diversa (" + ctx + ")");
         assertEquals(expected.getTotal(), actual.getTotal(), "total diverso (" + ctx + ")");
         assertTrue(actual.getEntry().size() <= expected.getEntry().size(), "Bundle piu' grande (" + ctx + ")");
+    }
+
+    /**
+     * List finale come la costruisce il Query (FHIRSRV.createDatiCliniciDisponibili): una voce per risorsa
+     * con primo coding valorizzato, Composition/DocumentReference escluse.
+     */
+    private List<String> queryList(Bundle b) {
+        List<String> out = new ArrayList<>();
+        for (Bundle.BundleEntryComponent e : b.getEntry()) {
+            Resource r = e.getResource();
+            if (r instanceof Composition || r instanceof DocumentReference) {
+                continue;
+            }
+            Coding c = primaryCoding(r);
+            if (c != null && c.hasCode()) {
+                out.add(r.getResourceType().name() + " " + c.getSystem() + "|" + c.getCode() + " " + c.getDisplay());
+            }
+        }
+        return out;
+    }
+
+    private static Coding primaryCoding(Resource r) {
+        CodeableConcept cc = null;
+        if (r instanceof Observation o) {
+            cc = o.getCode();
+        } else if (r instanceof Procedure p) {
+            cc = p.getCode();
+        } else if (r instanceof AllergyIntolerance a) {
+            cc = a.getCode();
+        } else if (r instanceof MedicationStatement m && m.hasMedicationCodeableConcept()) {
+            cc = m.getMedicationCodeableConcept();
+        }
+        return cc != null && cc.hasCoding() ? cc.getCodingFirstRep() : null;
     }
 
     private Bundle execute(String operation, String resourceType, String from, String to) {
@@ -140,12 +180,19 @@ class DatiCliniciDisponibiliIT {
                 .collect(Collectors.toList());
     }
 
-    /** Per ogni risorsa match: Composition che la referenziano e DocumentReference collegate. */
+    /**
+     * Per ogni risorsa match con codice (le uniche che producono una voce nella List del Query):
+     * Composition che la referenziano e DocumentReference collegate.
+     */
     private Map<String, String> documentsByMatch(Bundle b) {
         List<Resource> res = b.getEntry().stream().map(Bundle.BundleEntryComponent::getResource).toList();
         Map<String, String> out = new LinkedHashMap<>();
         for (Bundle.BundleEntryComponent e : b.getEntry()) {
             if (e.getSearch().getMode() != Bundle.SearchEntryMode.MATCH) {
+                continue;
+            }
+            Coding primary = primaryCoding(e.getResource());
+            if (primary == null || !primary.hasCode()) {
                 continue;
             }
             String k = key(e.getResource());
@@ -214,7 +261,9 @@ class DatiCliniciDisponibiliIT {
         Reference pat = create(p);
 
         // 24 documenti: ognuno con 2 Observation (glicemia e un codice che cambia ogni 3 documenti),
-        // 1 Procedure (2 codici alternati), 1 Observation senza codice ogni 4 documenti
+        // 1 Procedure (2 codici alternati), 1 Observation senza codice ogni 4 documenti,
+        // 1 AllergyIntolerance senza code (sostanza solo in reaction.substance, come gli LDO) e
+        // 1 MedicationStatement con medicationReference (senza codice): oltre 20 risorse per tipo
         for (int i = 0; i < 24; i++) {
             String date = String.format("%d-%02d-15", 2022 + i / 12, (i % 12) + 1);
             List<Reference> refs = new ArrayList<>();
@@ -223,6 +272,11 @@ class DatiCliniciDisponibiliIT {
             refs.add(create(procedure(pat, (i % 2 == 0) ? "P1" : "P2", date)));
             if (i % 4 == 0) {
                 refs.add(create(observation(pat, null, date)));
+            }
+            refs.add(create(allergyWithoutCode(pat, date)));
+            refs.add(create(medicationStatementByReference(pat, date)));
+            if (i % 6 == 0) {
+                refs.add(create(allergyWithCode(pat, "ALG-" + (i / 12), date)));
             }
             Composition comp = new Composition();
             comp.setStatus(Composition.CompositionStatus.FINAL);
@@ -260,6 +314,35 @@ class DatiCliniciDisponibiliIT {
         }
         o.setEffective(new DateTimeType(date));
         return o;
+    }
+
+    private AllergyIntolerance allergyWithoutCode(Reference p, String date) {
+        AllergyIntolerance a = new AllergyIntolerance();
+        a.setPatient(p);
+        a.addReaction().getSubstance().addCoding().setSystem("urn:oid:2.16.840.1.113883.2.9.77.22.11.2")
+                .setCode("260152009").setDisplay("Peli di gatto");
+        a.setOnset(new DateTimeType(date));
+        return a;
+    }
+
+    private AllergyIntolerance allergyWithCode(Reference p, String code, String date) {
+        AllergyIntolerance a = new AllergyIntolerance();
+        a.setPatient(p);
+        a.getCode().addCoding().setSystem(LOINC).setCode(code);
+        a.setOnset(new DateTimeType(date));
+        return a;
+    }
+
+    private MedicationStatement medicationStatementByReference(Reference p, String date) {
+        Medication med = new Medication();
+        med.getCode().addCoding().setSystem("http://www.whocc.no/atc").setCode("C08CA01");
+        Reference medRef = create(med);
+        MedicationStatement ms = new MedicationStatement();
+        ms.setStatus(MedicationStatement.MedicationStatementStatus.ACTIVE);
+        ms.setSubject(p);
+        ms.setMedication(medRef);
+        ms.setEffective(new DateTimeType(date));
+        return ms;
     }
 
     private Procedure procedure(Reference p, String code, String date) {
