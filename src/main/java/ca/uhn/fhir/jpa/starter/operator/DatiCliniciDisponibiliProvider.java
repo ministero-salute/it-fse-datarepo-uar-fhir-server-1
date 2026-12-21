@@ -37,6 +37,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import ca.uhn.fhir.jpa.api.dao.IFhirResourceDao;
+import ca.uhn.fhir.jpa.dao.ISearchBuilder;
+import ca.uhn.fhir.jpa.dao.SearchBuilderFactory;
 import ca.uhn.fhir.jpa.dao.tx.IHapiTransactionService;
 import ca.uhn.fhir.jpa.model.dao.JpaPid;
 import ca.uhn.fhir.jpa.searchparam.SearchParameterMap;
@@ -104,6 +106,10 @@ public class DatiCliniciDisponibiliProvider {
 
     @Autowired
     private IHapiTransactionService transactionService;
+
+    @SuppressWarnings("rawtypes")
+    @Autowired
+    private SearchBuilderFactory searchBuilderFactory;
 
     private static final Logger log = LoggerFactory.getLogger(DatiCliniciDisponibiliProvider.class);
 
@@ -368,18 +374,38 @@ public class DatiCliniciDisponibiliProvider {
         return out;
     }
 
-    /** Carica le risorse per PID: stessa dimensione e stesso ordine della lista richiesta. */
+    /** PID per blocco nel caricamento massivo delle risorse. */
+    private static final int LOAD_BATCH_SIZE = 500;
+
+    /**
+     * Carica le risorse per PID: stessa dimensione e stesso ordine della lista richiesta.
+     * Usa il caricamento massivo di HAPI (una query per blocco, risorse rimesse nella posizione richiesta)
+     * invece di una lettura per risorsa: con migliaia di risorse senza codice (es. AllergyIntolerance con la
+     * sola reaction.substance) le letture singole erano decine di migliaia di query.
+     */
+    @SuppressWarnings({ "unchecked", "rawtypes" })
     private List<Resource> loadByPids(IFhirResourceDao<?> dao, List<JpaPid> pids, RequestDetails requestDetails) {
         List<Resource> out = new ArrayList<>(pids.size());
         if (pids.isEmpty()) {
             return out;
         }
+        ISearchBuilder builder = searchBuilderFactory.newSearchBuilder(dao.getResourceType().getSimpleName(),
+                dao.getResourceType());
         transactionService.withRequest(requestDetails).execute(() -> {
-            for (JpaPid pid : pids) {
-                out.add((Resource) dao.readByPid(pid));
+            for (int from = 0; from < pids.size(); from += LOAD_BATCH_SIZE) {
+                List<JpaPid> chunk = pids.subList(from, Math.min(pids.size(), from + LOAD_BATCH_SIZE));
+                List<IBaseResource> loaded = new ArrayList<>(chunk.size());
+                builder.loadResourcesByPid(chunk, List.of(), loaded, false, requestDetails);
+                for (IBaseResource r : loaded) {
+                    out.add((Resource) r);
+                }
             }
             return null;
         });
+        if (out.size() != pids.size() || out.contains(null)) {
+            throw new IllegalStateException("Caricamento massivo incompleto: richieste " + pids.size()
+                    + " risorse, caricate " + out.stream().filter(java.util.Objects::nonNull).count());
+        }
         return out;
     }
 
